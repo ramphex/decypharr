@@ -43,10 +43,11 @@ type bindingWriter interface {
 }
 
 type indexRequest struct {
-	arrName string
-	entryID string
-	attempt int
-	version uint64
+	arrName  string
+	entryID  string
+	attempt  int
+	version  uint64
+	followUp int
 }
 
 type Indexer struct {
@@ -69,6 +70,16 @@ type Indexer struct {
 	closed             atomic.Bool
 	generationSequence atomic.Uint64
 	requestSequence    atomic.Uint64
+}
+
+// targetedFollowUps index an entry again after its first match. That match
+// can run before the Arr imports the download: the Arr may still hold older
+// file records whose library symlinks now resolve into this entry, such as
+// those of an earlier grab of the same release. The import then replaces them
+// under new IDs and links any further files, which only a later pass binds.
+var targetedFollowUps = [...]time.Duration{
+	2 * time.Minute,
+	10 * time.Minute,
 }
 
 var targetedIndexBackoff = [...]time.Duration{
@@ -239,12 +250,18 @@ func (i *Indexer) handle(ctx context.Context, request indexRequest) {
 		var stats matchStats
 		stats, err = i.reconcile(ctx, instance, request, managed)
 		if err == nil && stats.matched() > 0 {
+			i.scheduleFollowUp(ctx, request)
 			return
 		}
-		if err == nil {
+		if err == nil && request.followUp == 0 {
 			i.retryTargeted(ctx, request)
 			return
 		}
+	}
+	if request.followUp > 0 {
+		// The first pass already bound this entry, so a follow-up that
+		// finds nothing or fails is not retried.
+		return
 	}
 	i.logger.Debug().Err(err).Str("arr", request.arrName).Str("entry_id", request.entryID).Msg("Targeted Arr index attempt failed")
 	i.retryTargeted(ctx, request)
@@ -415,6 +432,26 @@ func (i *Indexer) targetedMediaIDs(ctx context.Context, instance arr.Arr, manage
 }
 
 // retryTargeted waits for the Arr to import the entry, then indexes it again.
+func (i *Indexer) scheduleFollowUp(ctx context.Context, request indexRequest) {
+	if request.followUp >= len(targetedFollowUps) || ctx.Err() != nil {
+		return
+	}
+	delay := targetedFollowUps[request.followUp]
+	next := indexRequest{arrName: request.arrName, entryID: request.entryID, followUp: request.followUp + 1}
+	i.wg.Go(func() {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+			// A refresh that ran since the first pass may have predated the
+			// import, so the follow-up must not count as covered by it.
+			next.version = i.requestSequence.Add(1)
+			i.enqueue(next)
+		}
+	})
+}
+
 func (i *Indexer) retryTargeted(ctx context.Context, request indexRequest) {
 	if ctx.Err() != nil {
 		return
