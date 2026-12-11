@@ -18,6 +18,7 @@ import (
 	grab "github.com/cavaliergopher/grab/v3"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/manager/link"
 	"github.com/sirrobot01/decypharr/pkg/notifications"
@@ -261,7 +262,8 @@ func (d *Downloader) createSymlinksWhenMountFilesAppear(ctx context.Context, ent
 			}
 
 			if file, exists := remainingFiles[entryName]; exists {
-				fileSymlinkPath := filepath.Join(symlinkDir, file.Name)
+				// The mount can serve names the symlink's filesystem cannot hold.
+				fileSymlinkPath := filepath.Join(symlinkDir, utils.ShortenFileName(file.Name, utils.MaxFileNameBytes))
 				if err := os.Symlink(fullPath, fileSymlinkPath); err != nil && !os.IsExist(err) {
 					return fmt.Errorf("failed to create symlink %s -> %s: %w", fileSymlinkPath, fullPath, err)
 				}

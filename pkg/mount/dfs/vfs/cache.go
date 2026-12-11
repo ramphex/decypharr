@@ -33,6 +33,11 @@ const (
 	// metadata flushes; crash exposure stays bounded by metaFlushInterval.
 	metaFlushDebounce = 500 * time.Millisecond
 
+	// metaSuffix names an item's metadata file after its data file;
+	// metaTmpSuffix is added on top while that file is being written.
+	metaSuffix    = ".json"
+	metaTmpSuffix = ".tmp"
+
 	// How long to keep unused cache items around before removing(no delete on disk, just remove from map and close file. Cleanup loop will remove from disk eventually.
 	itemIdleTimeout = 1 * time.Minute
 
@@ -186,7 +191,10 @@ func NewCache(ctx context.Context, mgr Backend, config *dfsconfig.FuseConfig) (*
 
 // GetItem returns or creates a cache item for the given file
 func (c *Cache) GetItem(entryName, filename string, fileSize int64) (*CacheItem, error) {
-	key := buildCacheKey(entryName, filename)
+	// Disk scans rebuild keys from the names on disk, so the key has to use those
+	// names for a scan to recognise an item that is in use.
+	dirName, dataName := cacheDiskNames(entryName, filename)
+	key := buildCacheKey(dirName, dataName)
 
 	// Fast path: already exists and isn't being torn down by the janitor.
 	if item, ok := c.items.Load(key); ok && !item.isClaimed() {
@@ -267,12 +275,12 @@ func (c *Cache) scanDiskCandidates() diskScanResult {
 
 		// Find data/meta pairs by .json suffix
 		for _, sub := range subEntries {
-			if sub.IsDir() || !strings.HasSuffix(sub.Name(), ".json") {
+			if sub.IsDir() || !strings.HasSuffix(sub.Name(), metaSuffix) {
 				continue
 			}
 
 			// Derive the data filename from the meta filename
-			filename := strings.TrimSuffix(sub.Name(), ".json")
+			filename := strings.TrimSuffix(sub.Name(), metaSuffix)
 			metaPath := filepath.Join(entryDir, sub.Name())
 			dataPath := filepath.Join(entryDir, filename)
 			key := buildCacheKey(entryName, filename)
@@ -517,7 +525,8 @@ func (c *Cache) storeDiskStats(candidates []candidateEntry, removed map[string]s
 }
 
 // newItem creates a new cache item. The underlying byte storage is a
-// buffer.Buffer over a sparse file at <CacheDir>/<entryName>/<filename>;
+// buffer.Buffer over a sparse file at <CacheDir>/<entryName>/<filename>
+// (shortened by cacheDiskNames when too long for the filesystem);
 // the buffer is seeded with any ranges from previously-persisted metadata
 // so a re-opened item can serve its cached bytes immediately without
 // re-downloading.
@@ -529,13 +538,14 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	_logger := c.logger.With().Str("entry", entryName).Str("filename", filename).Logger()
 	log := logger.NewRateLimitedLogger(logger.WithLogger(_logger))
 
-	itemDir := filepath.Join(c.config.CacheDir, entryName)
+	dirName, dataName := cacheDiskNames(entryName, filename)
+	itemDir := filepath.Join(c.config.CacheDir, dirName)
 	if err := os.MkdirAll(itemDir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create item dir: %w", err)
 	}
 
-	cachePath := filepath.Join(itemDir, filename)
-	metaPath := filepath.Join(itemDir, filename+".json")
+	cachePath := filepath.Join(itemDir, dataName)
+	metaPath := filepath.Join(itemDir, dataName+metaSuffix)
 
 	// Load existing metadata before constructing the buffer so its range
 	// tracker is seeded with anything the prior session persisted.
@@ -1129,7 +1139,7 @@ func (item *CacheItem) flushMetadata(force bool) {
 	}
 	// Atomic write: write to temp file then rename to avoid corrupt reads
 	// from scanDiskCandidates racing with this write.
-	tmpPath := item.metaPath + ".tmp"
+	tmpPath := item.metaPath + metaTmpSuffix
 	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
 		item.cache.logger.Warn().Err(err).Str("key", item.key).Msg("failed to write cache metadata")
 		item.metaDirty.Store(true) // retry on the next tick
@@ -1335,6 +1345,15 @@ func (item *CacheItem) Close() error {
 		}
 	})
 	return item.closeErr
+}
+
+// cacheDiskNames returns the directory and data file names used on disk for a
+// cached file. Both are unchanged unless they are too long for the filesystem.
+// The data name leaves room for the metadata file and its temporary copy, which
+// add suffixes to it.
+func cacheDiskNames(entryName, filename string) (dirName, dataName string) {
+	return utils.ShortenFileName(entryName, utils.MaxFileNameBytes),
+		utils.ShortenFileName(filename, utils.MaxFileNameBytes-len(metaSuffix+metaTmpSuffix))
 }
 
 func buildCacheKey(entryName, filename string) string {

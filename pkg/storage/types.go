@@ -526,7 +526,8 @@ func (e *Entry) IsValid() bool {
 
 // DownloadPath returns the expected download/symlink path for this entry
 func (e *Entry) DownloadPath() string {
-	return filepath.Join(e.SavePath, utils.RemoveExtension(e.Name))
+	path := filepath.Join(e.SavePath, utils.RemoveExtension(e.Name))
+	return utils.ShortenPathBase(path, utils.MaxFileNameBytes)
 }
 
 // SwitcherJob tracks the progress of a migration operation
