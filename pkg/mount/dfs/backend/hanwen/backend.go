@@ -83,6 +83,9 @@ func (b *Backend) Mount(ctx context.Context) error {
 		DisableXAttrs:        true,
 		IgnoreSecurityLabels: true,
 		MaxWrite:             1024 * 1024,
+		// Reads are answered from memory, which go-fuse can never splice. It
+		// still tries, and logs a "max pipe size" error for every 1 MiB read.
+		DisableSplice: true,
 		// The kernel defaults MaxBackground to 12, which caps in-flight
 		// readahead far below the VFS readahead window.
 		MaxBackground: b.config.FuseMaxBackground,
