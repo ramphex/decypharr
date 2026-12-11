@@ -1,9 +1,12 @@
 package reacquire
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -255,36 +258,84 @@ func mutationBindings(job Job) ([]Binding, error) {
 }
 
 func (handler *arrHandler) deleteArrFiles(ctx context.Context, instance arr.Arr, bindings []Binding) error {
-	byFileID := make(map[int]Binding, len(bindings))
+	present := make(map[int]struct{}, len(bindings))
+	var reimported []Binding
 	for _, binding := range bindings {
 		if binding.ArrFileID <= 0 {
 			continue
 		}
-		byFileID[binding.ArrFileID] = binding
-	}
-
-	present := make([]int, 0, len(byFileID))
-	for fileID, binding := range byFileID {
+		if _, seen := present[binding.ArrFileID]; seen {
+			continue
+		}
 		current, found, err := handler.arrs.LibraryFile(ctx, instance.Name, binding.ArrFileID)
 		if err != nil {
 			return err
 		}
 		if !found {
+			reimported = append(reimported, binding)
 			continue
 		}
 		if !bindingMatchesManagedFile(binding, current) {
 			return fmt.Errorf("arr file %d no longer matches the indexed media", binding.ArrFileID)
 		}
-		present = append(present, fileID)
+		present[binding.ArrFileID] = struct{}{}
+	}
+	if len(reimported) > 0 {
+		fileIDs, err := handler.reimportedFiles(ctx, instance, reimported)
+		if err != nil {
+			return err
+		}
+		for _, fileID := range fileIDs {
+			present[fileID] = struct{}{}
+		}
 	}
 
-	slices.Sort(present)
-	for _, fileID := range present {
+	fileIDs := slices.Sorted(maps.Keys(present))
+	for _, fileID := range fileIDs {
 		if err := handler.arrs.DeleteLibraryFile(ctx, instance.Name, fileID); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// reimportedFiles finds the current Arr files of bindings whose recorded file
+// ID is gone. Importing a release again makes the Arr replace its file records
+// under new IDs, and a binding can still name the old one. Searching without
+// deleting the new record finds nothing: the Arr still counts the media as
+// present. A file counts only when it sits at the bound library path, covers the
+// same media, and its symlink still points at the bound managed file, so a real
+// replacement imported to the same path is left alone.
+func (handler *arrHandler) reimportedFiles(ctx context.Context, instance arr.Arr, bindings []Binding) ([]int, error) {
+	mediaIDs := make([]int, 0, len(bindings))
+	for _, binding := range bindings {
+		mediaIDs = append(mediaIDs, cmp.Or(binding.SeriesID, binding.MovieID))
+	}
+	library, err := handler.arrs.LibraryFilesForMedia(ctx, instance.Name, mediaIDs)
+	if err != nil {
+		return nil, err
+	}
+	var fileIDs []int
+	for _, binding := range bindings {
+		for _, file := range library {
+			current := binding
+			current.ArrFileID = file.ArrFileID
+			if bindingMatchesManagedFile(current, file) && pointsAtManagedFile(file.Path, binding) {
+				fileIDs = append(fileIDs, file.ArrFileID)
+			}
+		}
+	}
+	return fileIDs, nil
+}
+
+// pointsAtManagedFile reports whether the library symlink at path resolves to
+// the managed file the binding names.
+func pointsAtManagedFile(path string, binding Binding) bool {
+	if binding.EntryFileName == "" {
+		return false
+	}
+	target, _ := symlinkTarget(path)
+	return target != "" && filepath.Base(target) == filepath.Base(binding.EntryFileName)
 }
 
 func bindingMatchesManagedFile(binding Binding, current arr.LibraryFile) bool {

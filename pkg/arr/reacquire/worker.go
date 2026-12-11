@@ -578,6 +578,16 @@ func (s *Service) replacementsForJob(job Job) ([]string, bool) {
 	if len(job.Bindings) == 1 && job.Bindings[0].Confidence == ConfidenceLibraryFile {
 		return nil, false
 	}
+	// A binding of the file being replaced is never its replacement, even after
+	// the same release is grabbed again under a new download ID.
+	replaced := make(map[[2]string]struct{}, len(job.Bindings))
+	for _, binding := range job.Bindings {
+		replaced[[2]string{binding.EntryID, binding.EntryFileID}] = struct{}{}
+	}
+	isReplaced := func(candidate Binding) bool {
+		_, ok := replaced[[2]string{candidate.EntryID, candidate.EntryFileID}]
+		return ok
+	}
 	downloads := make(map[string]struct{})
 	for _, target := range job.Bindings {
 		var candidates []Binding
@@ -588,7 +598,7 @@ func (s *Service) replacementsForJob(job Job) ([]string, bool) {
 			for _, episodeID := range target.EpisodeIDs {
 				episodeCandidates := s.index.ByEpisodeID(job.ArrName, episodeID)
 				candidate, found := replacementCandidate(episodeCandidates, job.DownloadID, func(candidate Binding) bool {
-					return candidate.SeriesID == target.SeriesID
+					return candidate.SeriesID == target.SeriesID && !isReplaced(candidate)
 				})
 				if !found {
 					return nil, false
@@ -603,6 +613,9 @@ func (s *Service) replacementsForJob(job Job) ([]string, bool) {
 		}
 
 		candidate, found := replacementCandidate(candidates, job.DownloadID, func(candidate Binding) bool {
+			if isReplaced(candidate) {
+				return false
+			}
 			if target.MovieID > 0 {
 				return candidate.MovieID == target.MovieID
 			}
