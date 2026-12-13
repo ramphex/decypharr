@@ -40,6 +40,8 @@ type Client struct {
 	retryableStatus map[int]struct{}
 	logger          zerolog.Logger
 	proxy           string
+
+	responseHeaderTimeout time.Duration
 }
 
 // WithMaxRetries sets the maximum number of retry attempts
@@ -53,6 +55,15 @@ func WithMaxRetries(maxRetries int) ClientOption {
 func WithTimeout(timeout time.Duration) ClientOption {
 	return func(c *Client) {
 		c.timeout = timeout
+	}
+}
+
+// WithResponseHeaderTimeout sets how long to wait for a server to start
+// answering. The default suits quick API calls; raise it for an endpoint that
+// does a lot of work before it replies.
+func WithResponseHeaderTimeout(timeout time.Duration) ClientOption {
+	return func(c *Client) {
+		c.responseHeaderTimeout = timeout
 	}
 }
 
@@ -212,6 +223,8 @@ func New(options ...ClientOption) *Client {
 		timeout: 60 * time.Second,
 		proxy:   "",
 		headers: make(map[string]string),
+
+		responseHeaderTimeout: 30 * time.Second,
 	}
 
 	// Create default http client
@@ -239,7 +252,7 @@ func New(options ...ClientOption) *Client {
 			MaxIdleConns:          100,
 			MaxIdleConnsPerHost:   10,
 			IdleConnTimeout:       30 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
+			ResponseHeaderTimeout: client.responseHeaderTimeout,
 			ExpectContinueTimeout: 1 * time.Second,
 			ForceAttemptHTTP2:     true,
 		}
